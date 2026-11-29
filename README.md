@@ -310,6 +310,14 @@ git push origin 0.2.0
 
 ### Local build (PyInstaller + Inno wizard)
 
+Fast path:
+
+```powershell
+.\Build Local Installer.bat
+```
+
+This builds the updater sidecar, the `DSSTools` PyInstaller folder, `.local-updater\installer\DSSToolsSetup.exe`, and `.local-updater\installer\checksums.txt` from the current working tree. The batch file uses `pyproject.toml` for the version and deletes old locally built installer files before writing the new one, so only one installer remains in `.local-updater\installer`. For custom versions or options, run `powershell -ExecutionPolicy Bypass -File tools\build_local_installer.ps1 -Version 0.1.56 -Clean`; use `-InstallDependencies` on a fresh machine; use `-SkipTests` only when you intentionally want the quickest possible local test installer.
+
 0. **Icon:** The repo ships **`DSS-Tools Icon.png`** and generated **`dss_tools.ico`** at the root. **PyInstaller** embeds that ICO into **`DSSTools.exe`** (`--icon`); the **Inno wizard** still uses **`SetupIconFile`**. Start-menu and desktop shortcuts use **`DSSTools.exe`** as **`IconFilename`** so the shell shows the **same** embedded resource the taskbar uses (a correct loose **`dss_tools.ico`** alone cannot fix a bad embedded icon). To refresh the ICO after editing the PNG: `pip install pillow` then `python tools/ensure_dss_tools_ico.py --force`. Without sources, the script falls back to **`tools/default_dss_tools.ico`** (generic blue tile).
 
 1. **Updater sidecar** (`onefile`, same as CI):

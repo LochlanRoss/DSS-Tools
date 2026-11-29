@@ -95,6 +95,7 @@ from dss_hours_tracker import (
     find_cached_employee_name_typos,
     filter_employee_names,
     FormattingProfile,
+    ensure_app_directories,
     get_app_root,
     get_windows_network_profile,
     is_alert_triggered,
@@ -282,8 +283,8 @@ class DssToolsTests(DssToolsFixtures):
     def test_main_installer_postinstall_cleanup(self) -> None:
         from dss_hours_tracker import main
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "DSSTools"
+        with self.workspace_dir("postinstall_cleanup") as temp_root:
+            root = temp_root / "DSSTools"
             root.mkdir()
             (root / "dss_hours_tracker_config.json").write_text("{}", encoding="utf-8")
             (root / "leftover.bin").write_bytes(b"x")
@@ -2097,27 +2098,36 @@ class DssToolsTests(DssToolsFixtures):
             app_root = get_app_root()
             self.assertTrue(str(app_root).endswith("DSSTools"))
 
-    def test_get_app_root_prefers_legacy_folder_when_present(self) -> None:
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            legacy = Path(tmp) / "DSSHoursTracker"
+    def test_get_app_root_prefers_primary_even_when_legacy_folder_is_present(self) -> None:
+        with self.workspace_dir("app_root_legacy") as root:
+            tmp = str(root)
+            legacy = root / "DSSHoursTracker"
             legacy.mkdir()
             with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}, clear=False):
                 app_root = get_app_root()
-            self.assertEqual(app_root, legacy)
+            self.assertEqual(app_root, root / "DSSTools")
 
     def test_get_app_root_prefers_primary_when_both_folders_exist(self) -> None:
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            legacy = Path(tmp) / "DSSHoursTracker"
-            primary = Path(tmp) / "DSSTools"
+        with self.workspace_dir("app_root_primary") as root:
+            tmp = str(root)
+            legacy = root / "DSSHoursTracker"
+            primary = root / "DSSTools"
             legacy.mkdir()
             primary.mkdir()
             with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}, clear=False):
                 app_root = get_app_root()
             self.assertEqual(app_root, primary)
+
+    def test_ensure_app_directories_falls_back_when_primary_is_unusable(self) -> None:
+        with self.workspace_dir("app_root_fallback") as root:
+            tmp = str(root)
+            primary = root / "DSSTools"
+            primary.write_text("not a directory", encoding="utf-8")
+            legacy = root / "DSSHoursTracker"
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}, clear=False):
+                app_root, cache_dir = ensure_app_directories()
+            self.assertEqual(app_root, legacy)
+            self.assertTrue(cache_dir.is_dir())
 
     def test_remove_config_keys_keeps_remaining_payload(self) -> None:
         with self.workspace_json("config_keys") as path:

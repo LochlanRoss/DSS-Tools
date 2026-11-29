@@ -14,6 +14,9 @@
 #define MyAppPublisher "DSS Tools"
 ; Match WIN_APP_USER_MODEL_ID in dss_hours_tracker.py (taskbar / shortcut identity).
 #define WinAppUserModelId "LochlanRoss.DSSTools.Application"
+#ifndef BuildDistDir
+#define BuildDistDir "..\dist"
+#endif
 
 #if FileExists(SourcePath + "..\dss_tools.ico")
 #define HasAppIco
@@ -61,8 +64,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\DSSTools\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\DSSToolsUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDistDir}\DSSTools\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDistDir}\DSSToolsUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef HasAppIco
 Source: "..\dss_tools.ico"; DestDir: "{app}"; DestName: "dss_tools.ico"; Flags: ignoreversion
 #endif
@@ -80,4 +83,4 @@ Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--installer-postinstall-cleanup"; StatusMsg: "Cleaning data from previous installs..."; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

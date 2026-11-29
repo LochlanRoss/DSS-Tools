@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -151,6 +152,68 @@ class TestDssToolsUpdater(unittest.TestCase):
         rmtree.assert_any_call(updates, ignore_errors=False)
         rmtree.assert_any_call(stray, ignore_errors=False)
         self.assertTrue(any("Skip deleting running updater" in line for line in lines))
+
+    def test_clean_transient_app_data_can_preserve_updates_dir(self) -> None:
+        from dss_tools_updater import CallableLog, clean_transient_app_data
+
+        lines: list[str] = []
+        current_exe = Path(sys.executable).resolve()
+
+        def fake_child(name: str, *, is_dir: bool, resolved: Path | None = None) -> Mock:
+            child = Mock()
+            child.name = name
+            child.is_dir.return_value = is_dir
+            child.resolve.return_value = resolved or Path(rf"C:\fake\{name}")
+            child.unlink = Mock()
+            return child
+
+        config = fake_child("dss_hours_tracker_config.json", is_dir=False)
+        updates = fake_child("updates", is_dir=True)
+        cache = fake_child("cache", is_dir=True)
+        updater = fake_child("DSSToolsUpdater.exe", is_dir=False, resolved=current_exe)
+        root = Mock()
+        root.is_dir.return_value = True
+        root.iterdir.return_value = [config, updates, cache, updater]
+
+        with patch("dss_tools_updater.shutil.rmtree") as rmtree:
+            clean_transient_app_data(root, CallableLog(lines.append), preserve_updates_dir=True)
+
+        updater.unlink.assert_not_called()
+        rmtree.assert_any_call(cache, ignore_errors=False)
+        self.assertEqual(rmtree.call_count, 1)
+        self.assertTrue(any("Preserved installer cache until install succeeds" in line for line in lines))
+
+    def test_clear_downloaded_installers_removes_update_assets(self) -> None:
+        from dss_tools_updater import CallableLog, clear_downloaded_installers
+
+        lines: list[str] = []
+        root = Path.cwd() / f"updater_cleanup_{uuid.uuid4().hex}"
+        updates_dir = root / "updates"
+        updates_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            oldest = updates_dir / "DSSTools-0.1.53.exe"
+            newest = updates_dir / "DSSTools-0.1.54.msi"
+            note = updates_dir / "notes.txt"
+            oldest.write_bytes(b"old")
+            newest.write_bytes(b"new")
+            note.write_text("keep", encoding="utf-8")
+
+            deleted = clear_downloaded_installers(root, CallableLog(lines.append), keep_latest=0)
+
+            self.assertEqual(deleted, 2)
+            self.assertFalse(oldest.exists())
+            self.assertFalse(newest.exists())
+            self.assertTrue(note.exists())
+            self.assertTrue(updates_dir.exists())
+            self.assertTrue(any("Removed downloaded installer" in line for line in lines))
+        finally:
+            for child in sorted(root.rglob("*"), reverse=True):
+                if child.is_file():
+                    child.unlink()
+                elif child.is_dir():
+                    child.rmdir()
+            if root.exists():
+                root.rmdir()
 
     def test_terminate_process_tree_with_retries_waits_before_final_attempt(self) -> None:
         from dss_tools_updater import terminate_process_tree_with_retries_windows

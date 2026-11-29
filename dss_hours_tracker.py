@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import math
+import multiprocessing
 import os
 import queue
 import re
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import traceback
 import urllib.error
 import urllib.request
 import zipfile
@@ -104,7 +106,7 @@ SIGNIN_FOOTER_PREFIXES = (
 
 LEFT_NAME_COLS = tuple(range(20, 28))   # T:AA
 LEFT_HOUR_COLS = tuple(range(29, 32))   # AC:AE
-RIGHT_NAME_COLS = tuple(range(29, 48))  # AC:AV
+RIGHT_NAME_COLS = tuple(range(41, 49))  # AO:AV (Representative; AF:AN is Description)
 RIGHT_HOUR_COLS = tuple(range(50, 53))  # AX:AZ
 CONFIG_FILENAME = "dss_hours_tracker_config.json"
 DEFAULT_PROFILE_NAME = "Default"
@@ -1307,37 +1309,111 @@ def timesheet_comparison_suppression_key(finding: TimesheetComparisonFinding) ->
 
 
 def _app_root_primary_and_legacy(base_dir: Path) -> Path:
-    primary = base_dir / APP_DIRNAME
-    legacy = base_dir / LEGACY_APP_DIRNAME
-    if primary.exists():
-        return primary
-    if legacy.exists():
-        return legacy
-    return primary
+    return base_dir / APP_DIRNAME
+
+
+def _candidate_app_roots() -> list[Path]:
+    roots: list[Path] = []
+    override_root = os.environ.get("DSS_TOOLS_APPDATA_ROOT")
+    if override_root:
+        roots.append(Path(override_root))
+    if os.name == "nt":
+        for env_name in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_name)
+            if base:
+                roots.extend([Path(base) / APP_DIRNAME, Path(base) / LEGACY_APP_DIRNAME])
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        roots.extend([exe_dir / APP_DIRNAME, exe_dir / LEGACY_APP_DIRNAME])
+    home = Path.home()
+    roots.extend([
+        home / "Documents" / APP_DIRNAME,
+        home / "Documents" / LEGACY_APP_DIRNAME,
+        home / f".{APP_DIRNAME}",
+        home / f".{LEGACY_APP_DIRNAME}",
+    ])
+    if not getattr(sys, "frozen", False):
+        roots.append(Path.cwd() / ".dss-tools-appdata")
+    roots.append(Path(tempfile.gettempdir()) / APP_DIRNAME)
+    return list(dict.fromkeys(roots))
 
 
 def get_app_root() -> Path:
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return _app_root_primary_and_legacy(Path(base))
-    if getattr(sys, "frozen", False):
-        return _app_root_primary_and_legacy(Path(sys.executable).resolve().parent)
-    primary = Path.home() / f".{APP_DIRNAME}"
-    legacy = Path.home() / f".{LEGACY_APP_DIRNAME}"
-    if primary.exists():
-        return primary
-    if legacy.exists():
-        return legacy
-    return primary
+    return _candidate_app_roots()[0]
 
 
 def ensure_app_directories() -> tuple[Path, Path]:
-    app_root = get_app_root()
-    cache_dir = app_root / CACHE_DIRNAME
-    app_root.mkdir(parents=True, exist_ok=True)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return app_root, cache_dir
+    errors: list[str] = []
+    for app_root in _candidate_app_roots():
+        try:
+            cache_dir = app_root / CACHE_DIRNAME
+            app_root.mkdir(parents=True, exist_ok=True)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return app_root, cache_dir
+        except Exception as exc:
+            errors.append(f"{app_root}: {type(exc).__name__}: {exc}")
+    raise RuntimeError("Unable to create DSS Tools app-data directories:\n" + "\n".join(errors))
+
+
+def record_runtime_fallback(reason: str, exc: BaseException | None = None) -> Path | None:
+    """Persist and print fallback telemetry so packaged UI downgrades are never silent."""
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    lines = [
+        f"[{timestamp}] DSS Tools fallback path used",
+        f"Reason: {reason}",
+        f"Frozen: {bool(getattr(sys, 'frozen', False))}",
+        f"Executable: {sys.executable}",
+        f"Version: {discover_app_version()}",
+    ]
+    if exc is not None:
+        lines.append(f"Exception: {type(exc).__name__}: {exc}")
+        lines.append("Traceback:")
+        lines.extend(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    payload = "\n".join(line.rstrip("\n") for line in lines) + "\n\n"
+    try:
+        sys.stderr.write(payload)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    candidate_roots = _candidate_app_roots()
+    errors: list[str] = []
+    for app_root in dict.fromkeys(candidate_roots):
+        try:
+            app_root.mkdir(parents=True, exist_ok=True)
+            log_path = app_root / "fallback_telemetry.log"
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+            return log_path
+        except Exception as log_exc:
+            errors.append(f"{app_root}: {type(log_exc).__name__}: {log_exc}")
+    try:
+        sys.stderr.write("Could not write fallback telemetry log:\n" + "\n".join(errors) + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+    return None
+
+
+def record_startup_telemetry(message: str) -> Path | None:
+    """Append lightweight startup breadcrumbs for packaged launch/shortcut issues."""
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    payload = (
+        f"[{timestamp}] {message}\n"
+        f"Frozen: {bool(getattr(sys, 'frozen', False))}\n"
+        f"Executable: {sys.executable}\n"
+        f"Version: {discover_app_version()}\n\n"
+    )
+    candidate_roots = _candidate_app_roots()
+    for app_root in dict.fromkeys(candidate_roots):
+        try:
+            app_root.mkdir(parents=True, exist_ok=True)
+            log_path = app_root / "startup_telemetry.log"
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+            return log_path
+        except Exception:
+            continue
+    return None
 
 
 def resolve_app_icon_path() -> Path | None:
@@ -2523,7 +2599,7 @@ def source_cache_key(source_path: Path) -> str:
 
 
 def cache_file_path(cache_dir: Path, source_path: Path) -> Path:
-    return cache_dir / f"{source_cache_key(source_path)}.json"
+    return cache_dir / f"v2-{source_cache_key(source_path)}.json"
 
 
 def serialize_daily_record(record: DailyRecord) -> dict:
@@ -5226,11 +5302,17 @@ def selection_ranges_for_source_ranges(source_ranges: str, *, prefer_name_only: 
 
 
 def find_name_cell(ws, start_row: int, column_indexes: Iterable[int]) -> tuple[str, str] | tuple[None, None]:
-    for col_idx in reversed(tuple(column_indexes)):
-        for row_idx in range(start_row, start_row + 3):
+    columns = tuple(column_indexes)
+    for row_idx in range(start_row, start_row + 3):
+        for col_idx in columns:
             value = ws.cell(row=row_idx, column=col_idx).value
-            if is_text_name(value):
-                return value.strip(), f"{get_column_letter(col_idx)}{row_idx}"
+            if not is_text_name(value):
+                continue
+            name = _compact_cell_text(value)
+            # Roles are often wrapped onto another line or separated with padding.
+            name = re.sub(r"\s+\([^()]*\)\s*$", "", name)
+            if name and not name.startswith("(") and name.count("(") == name.count(")"):
+                return name, f"{get_column_letter(col_idx)}{row_idx}"
     return None, None
 
 
@@ -5740,7 +5822,7 @@ def select_excel_workbook_ranges(source_path: Path, sheet_name: str, ranges: Ite
         excel = win32com.client.Dispatch("Excel.Application")
         workbook = find_open_excel_workbook(excel, source_path)
         if workbook is None:
-            workbook = excel.Workbooks.Open(str(source_path))
+            workbook = excel.Workbooks.Open(str(source_path), UpdateLinks=0, ReadOnly=True)
         worksheet = workbook.Worksheets(sheet_name)
         worksheet.Activate()
         excel.Visible = True
@@ -6157,6 +6239,16 @@ def tracker_data_invalidated_for_cache_clear(data: TrackerData) -> TrackerData:
     )
 
 
+def parse_workbook_cache_miss_worker(
+    source_path_text: str,
+    workbook_bytes: bytes,
+) -> tuple[Path, list[DailyRecord], list[SheetParseWarning], list[WorkbookHealthItem], dict[str, str]]:
+    source_path = Path(source_path_text)
+    sheet_hashes = compute_all_dated_sheet_hashes(workbook_bytes)
+    parsed_records, file_warnings, file_health = process_workbook_bytes(source_path, workbook_bytes)
+    return source_path, parsed_records, file_warnings, file_health, sheet_hashes
+
+
 def load_tracker_data(
     source_paths: Path | Iterable[Path],
     previous_data: TrackerData | None = None,
@@ -6217,7 +6309,7 @@ def load_tracker_data(
             return
         clamped_fraction = min(max(file_fraction, 0.0), 1.0)
         with state_lock:
-            file_progress[source_path] = clamped_fraction
+            file_progress[source_path] = max(file_progress.get(source_path, 0.0), clamped_fraction)
             overall = sum(file_progress.values()) / total_files
         progress_callback(overall, message)
 
@@ -6283,11 +6375,12 @@ def load_tracker_data(
         file_hash = compute_workbook_content_hash(workbook_bytes)
         file_hashes[source_path] = file_hash
         emit_overall_progress(source_path, 0.1, f"Hashed {source_path.name}")
-        if not force_reparse and previous_hashes.get(source_path) == file_hash:
+        previous_records_for_path = previous_records_by_path.get(source_path, [])
+        if not force_reparse and previous_hashes.get(source_path) == file_hash and previous_records_for_path:
             with state_lock:
                 reused_paths.append(source_path)
                 cache_status_by_path[source_path] = "Memory Hit"
-                daily_records.extend(previous_records_by_path.get(source_path, []))
+                daily_records.extend(previous_records_for_path)
                 parse_warnings.extend(previous_warnings_by_source_file.get(source_path.name, []))
                 workbook_health.extend(previous_health_by_source_file.get(source_path.name, []))
             emit_overall_progress(source_path, 1.0, f"Unchanged {source_path.name}")
@@ -6301,7 +6394,7 @@ def load_tracker_data(
                 continue
             raise_if_cancelled(f"Cancelled loading {source_path.name}")
             cached_records = load_cached_daily_records(cache_dir, source_path, file_hash)
-            if cached_records is not None:
+            if cached_records is not None and cached_records:
                 with state_lock:
                     reused_paths.append(source_path)
                     cache_status_by_path[source_path] = "Disk Hit"
@@ -6337,6 +6430,12 @@ def load_tracker_data(
                     )
                 emit_overall_progress(source_path, 1.0, f"Loaded cached data for {source_path.name}")
             else:
+                if cached_records == []:
+                    try:
+                        cache_file_path(cache_dir, source_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    emit_overall_progress(source_path, 0.15, f"Ignoring empty cache for {source_path.name}")
                 merged = merge_workbook_from_cache_by_sheet_hashes(
                     source_path=source_path,
                     workbook_bytes=workbook_bytes,
@@ -6375,29 +6474,72 @@ def load_tracker_data(
 
     if pending_parse_inputs:
         max_workers = min(MAX_ALLOWED_PARALLEL_PARSE_WORKERS, max(1, int(max_parallel_parse_workers)), len(pending_parse_inputs))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_map = {
-                executor.submit(parse_miss_file, source_path, workbook_bytes): source_path
-                for source_path, workbook_bytes in pending_parse_inputs
-            }
-            for future in concurrent.futures.as_completed(future_map):
-                raise_if_cancelled("Cancelled DSS load.")
-                source_path = future_map[future]
-                parsed_source_path, parsed_records, file_warnings, file_health, sheet_hashes = future.result()
-                save_cached_daily_records(
-                    cache_dir,
-                    parsed_source_path,
-                    file_hashes[parsed_source_path],
+        use_process_pool = max_workers > 1 and len(pending_parse_inputs) > 1
+        executor_cls: type[concurrent.futures.Executor]
+        if use_process_pool:
+            executor_cls = concurrent.futures.ProcessPoolExecutor
+            for source_path, _workbook_bytes in pending_parse_inputs:
+                emit_overall_progress(source_path, 0.2, f"Parsing {source_path.name} in parallel")
+        else:
+            executor_cls = concurrent.futures.ThreadPoolExecutor
+
+        def handle_parse_result(
+            source_path: Path,
+            result: tuple[Path, list[DailyRecord], list[SheetParseWarning], list[WorkbookHealthItem], dict[str, str]],
+        ) -> None:
+            parsed_source_path, parsed_records, file_warnings, file_health, sheet_hashes = result
+            save_cached_daily_records(
+                cache_dir,
+                parsed_source_path,
+                file_hashes[parsed_source_path],
+                parsed_records,
+                parse_warnings=file_warnings,
+                workbook_health=file_health,
+                sheet_hashes=sheet_hashes,
+            )
+            emit_overall_progress(source_path, 1.0, f"Finished {source_path.name}")
+            if partial_callback is not None:
+                emit_partial_data(
+                    source_path,
                     parsed_records,
-                    parse_warnings=file_warnings,
-                    workbook_health=file_health,
-                    sheet_hashes=sheet_hashes,
+                    file_warnings,
+                    file_health,
+                    f"Showing completed data from {source_path.name} while remaining DSS workbooks continue loading.",
                 )
-                with state_lock:
-                    parse_warnings.extend(file_warnings)
-                    workbook_health.extend(file_health)
-                    daily_records.extend(parsed_records)
-                emit_overall_progress(source_path, 1.0, f"Finished {source_path.name}")
+            with state_lock:
+                parse_warnings.extend(file_warnings)
+                workbook_health.extend(file_health)
+                daily_records.extend(parsed_records)
+
+        completed_paths: set[Path] = set()
+        try:
+            with executor_cls(max_workers=max_workers) as executor:
+                if use_process_pool:
+                    future_map = {
+                        executor.submit(parse_workbook_cache_miss_worker, str(source_path), workbook_bytes): source_path
+                        for source_path, workbook_bytes in pending_parse_inputs
+                    }
+                else:
+                    future_map = {
+                        executor.submit(parse_miss_file, source_path, workbook_bytes): source_path
+                        for source_path, workbook_bytes in pending_parse_inputs
+                    }
+                for future in concurrent.futures.as_completed(future_map):
+                    raise_if_cancelled("Cancelled DSS load.")
+                    source_path = future_map[future]
+                    handle_parse_result(source_path, future.result())
+                    completed_paths.add(source_path)
+        except OperationCancelled:
+            raise
+        except (OSError, RuntimeError):
+            if not use_process_pool:
+                raise
+            for source_path, workbook_bytes in pending_parse_inputs:
+                if source_path in completed_paths:
+                    continue
+                raise_if_cancelled("Cancelled DSS load.")
+                emit_overall_progress(source_path, 0.15, f"Parallel process parsing unavailable; parsing {source_path.name} in the loader thread")
+                handle_parse_result(source_path, parse_miss_file(source_path, workbook_bytes))
     return build_tracker_data_with_status(
         normalized_paths,
         file_hashes,
@@ -9447,7 +9589,8 @@ class DssToolsApp(tk.Tk):
                 worksheet.append(headings)
                 for row in rows:
                     worksheet.append(list(row))
-                workbook.save(export_path)
+                with export_path.open("xb") as handle:
+                    workbook.save(handle)
             else:
                 def csv_escape(value: str) -> str:
                     return '"' + value.replace('"', '""') + '"'
@@ -9455,7 +9598,11 @@ class DssToolsApp(tk.Tk):
                 lines = [",".join(csv_escape(value) for value in headings)]
                 for row in rows:
                     lines.append(",".join(csv_escape(value) for value in row))
-                export_path.write_text("\n".join(lines), encoding="utf-8")
+                with export_path.open("x", encoding="utf-8") as handle:
+                    handle.write("\n".join(lines))
+        except FileExistsError:
+            messagebox.showerror("Export Current View", "That file already exists. Choose a new filename for the export.")
+            return
         except Exception as exc:
             messagebox.showerror("Export Current View", f"Could not export the current view.\n\n{exc}")
             return
@@ -11170,9 +11317,21 @@ class DssToolsApp(tk.Tk):
 
 
 def main() -> int:
+    multiprocessing.freeze_support()
+    record_startup_telemetry("Process entered dss_hours_tracker.main().")
     parser = argparse.ArgumentParser(description="DSS Tools — desktop DSS labour-hour summaries and workflows.")
     parser.add_argument(
         "--installer-postinstall-cleanup",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--qt-smoke-test",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--legacy-tk",
         action="store_true",
         help=argparse.SUPPRESS,
     )
@@ -11180,21 +11339,72 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.installer_postinstall_cleanup:
+        record_startup_telemetry("Running installer postinstall cleanup mode.")
         from dss_tools_updater import CallableLog, clean_transient_app_data
 
         clean_transient_app_data(get_app_root(), CallableLog())
         return 0
 
     initial_source = [Path(path).expanduser().resolve() for path in args.source] if args.source else None
+    if args.qt_smoke_test:
+        try:
+            from dss_qt_app import qt_smoke_test
+
+            return int(qt_smoke_test())
+        except Exception as exc:
+            record_runtime_fallback("Qt smoke test failed.", exc)
+            return 70
+
+    allow_legacy_tk = args.legacy_tk or os.environ.get("DSS_TOOLS_ALLOW_TK_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
     try:
         from dss_qt_app import launch_qt_app
-    except Exception:
+    except Exception as exc:
+        fallback_reason = "Qt UI import failed; starting legacy Tk UI." if allow_legacy_tk else "Qt UI import failed; legacy Tk fallback blocked."
+        fallback_log = record_runtime_fallback(fallback_reason, exc)
         if os.name == "nt" and getattr(sys, "frozen", False):
             _windows_set_explicit_app_user_model_id()
+        if not allow_legacy_tk:
+            try:
+                log_hint = f"\n\nTelemetry log:\n{fallback_log}" if fallback_log is not None else ""
+                messagebox.showerror(
+                    "DSS Tools Qt UI Failed",
+                    "The Qt UI could not be started, and DSS Tools will not open the legacy fallback UI automatically."
+                    "\n\nThis prevents the app from silently changing appearance or behavior."
+                    f"\n\nReason: {type(exc).__name__}: {exc}"
+                    f"{log_hint}",
+                )
+            except Exception:
+                pass
+            return 70
+        try:
+            log_hint = f"\n\nTelemetry log:\n{fallback_log}" if fallback_log is not None else ""
+            messagebox.warning(
+                "DSS Tools Fallback UI",
+                "The Qt UI could not be started, so DSS Tools is opening the legacy fallback UI."
+                f"\n\nReason: {type(exc).__name__}: {exc}"
+                f"{log_hint}",
+            )
+        except Exception:
+            pass
         app = DssToolsApp(initial_source=initial_source)
         app.mainloop()
         return 0
-    return int(launch_qt_app(initial_source=initial_source))
+    try:
+        record_startup_telemetry("Qt UI import succeeded; launching Qt event loop.")
+        return int(launch_qt_app(initial_source=initial_source))
+    except Exception as exc:
+        fallback_log = record_runtime_fallback("Qt UI launch failed after import.", exc)
+        try:
+            log_hint = f"\n\nTelemetry log:\n{fallback_log}" if fallback_log is not None else ""
+            messagebox.showerror(
+                "DSS Tools Qt UI Failed",
+                "The Qt UI was imported but failed while launching."
+                f"\n\nReason: {type(exc).__name__}: {exc}"
+                f"{log_hint}",
+            )
+        except Exception:
+            pass
+        return 70
 
 
 if __name__ == "__main__":

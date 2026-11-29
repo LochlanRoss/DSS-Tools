@@ -19,8 +19,8 @@ from openpyxl import Workbook
 
 import dss_hours_tracker as core
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QPoint, Qt, QTimer, QUrl, Signal, QItemSelectionModel
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QPoint, QSettings, Qt, QTimer, QUrl, Signal, QItemSelectionModel
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -48,7 +48,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
+    QSizeGrip,
     QSizePolicy,
+    QStyle,
     QSpinBox,
     QSplitter,
     QStyledItemDelegate,
@@ -737,6 +739,7 @@ class DataTablePage(QWidget):
 
 class CheckListPopup(QFrame):
     selectionChanged = Signal(list)
+    widthChanged = Signal(int)
     CHECKED_MARK = "\u2611"
     UNCHECKED_MARK = "\u2610"
 
@@ -748,10 +751,36 @@ class CheckListPopup(QFrame):
         self.selected: set[str] = set()
         self.list_widget = QListWidget(self)
         self.list_widget.setSelectionMode(QListWidget.NoSelection)
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setTextElideMode(Qt.ElideNone)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(0)
         layout.addWidget(self.list_widget)
+        grip = QSizeGrip(self)
+        grip.setToolTip("Drag to resize the dropdown")
+        grip.setAccessibleName("Resize dropdown")
+        layout.addWidget(grip, alignment=Qt.AlignRight)
+        self._opening_width = 0
         self.list_widget.itemClicked.connect(self._on_item_clicked)
+
+    def open_at(self, anchor: QPoint, screen_bounds, preferred_width: int) -> None:
+        width = min(preferred_width, screen_bounds.width())
+        left = max(screen_bounds.left(), min(anchor.x(), screen_bounds.right() - width + 1))
+        self.setMinimumWidth(min(160, width))
+        self.setMaximumWidth(screen_bounds.right() - left + 1)
+        self.setFixedHeight(min(320, screen_bounds.height()))
+        self.resize(width, self.height())
+        top = max(screen_bounds.top(), min(anchor.y(), screen_bounds.bottom() - self.height() + 1))
+        self.move(left, top)
+        self._opening_width = self.width()
+        self.show()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        super().hideEvent(event)
+        if self._opening_width and self.width() != self._opening_width:
+            self.widthChanged.emit(self.width())
 
     def _display_text(self, label: str, checked: bool) -> str:
         return f"{self.CHECKED_MARK if checked else self.UNCHECKED_MARK} {label}"
@@ -798,15 +827,21 @@ class CheckListPopup(QFrame):
 class CheckListButton(QPushButton):
     selectionChanged = Signal(list)
 
-    def __init__(self, all_text: str, noun: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, all_text: str, noun: str, parent: QWidget | None = None, *,
+        width_settings: QSettings | None = None, width_key: str = "",
+    ) -> None:
         super().__init__(all_text, parent)
         self.all_text = all_text
         self.noun = noun
         self.values: list[str] = []
         self.selected: list[str] = []
         self._all_selected_mode = True
+        self._width_settings = width_settings
+        self._width_key = width_key
         self.popup = CheckListPopup(self, all_text, "Uncheck All")
         self.popup.selectionChanged.connect(self._set_selection)
+        self.popup.widthChanged.connect(self._save_popup_width)
         self.clicked.connect(self._show_popup)
 
     def set_choices(self, values: Iterable[str], selected: Iterable[str] | None = None, force_single: bool = False) -> None:
@@ -845,9 +880,15 @@ class CheckListButton(QPushButton):
         if not self.values:
             return
         self.popup.set_values(self.values, self.selected)
-        self.popup.resize(max(self.width(), 260), 320)
-        self.popup.move(self.mapToGlobal(QPoint(0, self.height())))
-        self.popup.show()
+        width = max(self.width(), 260)
+        if self._width_settings is not None:
+            width = max(160, self._width_settings.value(self._width_key, width, type=int))
+        self.popup.open_at(self.mapToGlobal(QPoint(0, self.height())), self.screen().availableGeometry(), width)
+
+    def _save_popup_width(self, width: int) -> None:
+        if self._width_settings is not None:
+            self._width_settings.setValue(self._width_key, width)
+            self._width_settings.sync()
 
     def _set_selection(self, values: list[str]) -> None:
         self.selected = values if values else []
@@ -1163,6 +1204,8 @@ class NameTypoWorker(QObject):
         missing_email_suppressions: set[str],
         employee_outlook_display_names: dict[str, str],
         outlook_lookup_cache: dict[str, core.OutlookLookupCacheEntry],
+        *,
+        lookup_outlook: bool,
     ) -> None:
         super().__init__()
         self.employee_names = list(employee_names)
@@ -1171,6 +1214,7 @@ class NameTypoWorker(QObject):
         self.missing_email_suppressions = set(missing_email_suppressions)
         self.employee_outlook_display_names = dict(employee_outlook_display_names)
         self.outlook_lookup_cache = dict(outlook_lookup_cache)
+        self.lookup_outlook = lookup_outlook
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -1214,7 +1258,7 @@ class NameTypoWorker(QObject):
                 for employee, display_name in cached_display_names.items():
                     if display_name.strip() and not self.employee_outlook_display_names.get(employee, "").strip():
                         self.employee_outlook_display_names[employee] = display_name.strip()
-                if query_names:
+                if query_names and self.lookup_outlook:
                     self.progressChanged.emit(0.2, f"Querying Outlook for {len(query_names)} remaining unresolved name(s)...")
                     try:
                         query_results, address_book_names = core.query_outlook_emails(
@@ -1232,7 +1276,7 @@ class NameTypoWorker(QObject):
                         address_book_names = []
                         query_results = {}
                     cache_updates = core.update_outlook_lookup_cache(cache_updates, query_names, query_results)
-                else:
+                elif not query_names:
                     self.progressChanged.emit(0.7, "All unresolved names were satisfied from the local cache.")
             else:
                 self.progressChanged.emit(0.7, "All unresolved names were matched against the local cache.")
@@ -1889,6 +1933,7 @@ class ConfigurationPage(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self._syncing_settings = False
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2069,23 +2114,23 @@ class ConfigurationPage(QWidget):
         layout.addWidget(maintenance)
         layout.addWidget(diagnostics)
 
-        self.disable_typo_box.toggled.connect(self.settingsChanged.emit)
-        self.show_daily_raw_box.toggled.connect(self.settingsChanged.emit)
-        self.quickload_box.toggled.connect(self.settingsChanged.emit)
-        self.hash_poll_spin.valueChanged.connect(self.settingsChanged.emit)
-        self.update_check_delay_spin.valueChanged.connect(self.settingsChanged.emit)
-        self.max_parallel_spin.valueChanged.connect(self.settingsChanged.emit)
-        self.partial_preview_box.toggled.connect(self.settingsChanged.emit)
-        self.quickload_hotkey_combo.lineEdit().editingFinished.connect(self.settingsChanged.emit)
-        self.auto_update_check_box.toggled.connect(self.settingsChanged.emit)
-        self.auto_update_download_box.toggled.connect(self.settingsChanged.emit)
-        self.signin_hours_check_box.toggled.connect(self.settingsChanged.emit)
-        self.library_root_edit.editingFinished.connect(self.settingsChanged.emit)
-        self.timesheet_root_edit.editingFinished.connect(self.settingsChanged.emit)
-        self.timesheet_review_employee_combo.editTextChanged.connect(self.settingsChanged.emit)
-        self.job_note_rules_edit.textChanged.connect(self.settingsChanged.emit)
+        self.disable_typo_box.toggled.connect(self._emit_settings_changed)
+        self.show_daily_raw_box.toggled.connect(self._emit_settings_changed)
+        self.quickload_box.toggled.connect(self._emit_settings_changed)
+        self.hash_poll_spin.valueChanged.connect(self._emit_settings_changed)
+        self.update_check_delay_spin.valueChanged.connect(self._emit_settings_changed)
+        self.max_parallel_spin.valueChanged.connect(self._emit_settings_changed)
+        self.partial_preview_box.toggled.connect(self._emit_settings_changed)
+        self.quickload_hotkey_combo.lineEdit().editingFinished.connect(self._emit_settings_changed)
+        self.auto_update_check_box.toggled.connect(self._emit_settings_changed)
+        self.auto_update_download_box.toggled.connect(self._emit_settings_changed)
+        self.signin_hours_check_box.toggled.connect(self._emit_settings_changed)
+        self.library_root_edit.editingFinished.connect(self._emit_settings_changed)
+        self.timesheet_root_edit.editingFinished.connect(self._emit_settings_changed)
+        self.timesheet_review_employee_combo.editTextChanged.connect(self._emit_settings_changed)
+        self.job_note_rules_edit.textChanged.connect(self._emit_settings_changed)
         for edit in self._theme_line_edits.values():
-            edit.editingFinished.connect(self.settingsChanged.emit)
+            edit.editingFinished.connect(self._emit_settings_changed)
             edit.textChanged.connect(lambda _text, field=edit: self._apply_theme_edit_preview(field))
         self.library_root_browse_button.clicked.connect(self._browse_library_root)
         self.timesheet_root_browse_button.clicked.connect(self._browse_timesheet_root)
@@ -2103,6 +2148,10 @@ class ConfigurationPage(QWidget):
         self.check_name_typos_button.clicked.connect(self.checkNameTyposRequested.emit)
         self.show_app_data_button.clicked.connect(self.showAppDataRequested.emit)
         self._refresh_persistence_summary()
+
+    def _emit_settings_changed(self, *_args: object) -> None:
+        if not self._syncing_settings:
+            self.settingsChanged.emit()
 
     def _browse_library_root(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose DSS Library Root Folder", self.library_root_edit.text().strip() or str(Path.home()))
@@ -2176,6 +2225,7 @@ class ConfigurationPage(QWidget):
         self.update_status_label.setText(text)
 
     def set_settings(self, settings: core.AppSettings) -> None:
+        self._syncing_settings = True
         self.disable_typo_box.setChecked(settings.disable_name_typo_notifications)
         self.show_daily_raw_box.setChecked(settings.show_daily_raw_tab)
         self.quickload_box.setChecked(settings.quickload_last_sources_enabled)
@@ -2196,6 +2246,7 @@ class ConfigurationPage(QWidget):
                 edit.setText(getattr(settings.ui_theme, attr))
                 self._apply_theme_edit_preview(edit)
         self.appearance_preset_combo.setCurrentText(core.ui_theme_preset_name(settings.ui_theme))
+        self._syncing_settings = False
 
     def set_timesheet_review_employee_choices(self, employees: Iterable[str], selected_employee: str) -> None:
         current_text = selected_employee.strip() or self.timesheet_review_employee_combo.currentText().strip()
@@ -2365,10 +2416,13 @@ class DssQtMainWindow(QMainWindow):
 
     def __init__(self, initial_source: list[Path] | None = None) -> None:
         super().__init__()
+        core.record_startup_telemetry("Qt main window: constructor entered.")
         self.app_root, self.cache_dir = core.ensure_app_directories()
+        core.record_startup_telemetry(f"Qt main window: app data ready at {self.app_root}; cache={self.cache_dir}.")
         self.updates_dir = self.app_root / core.UPDATE_DIRNAME
         self.updates_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.app_root / core.CONFIG_FILENAME
+        core.record_startup_telemetry(f"Qt main window: config path is {self.config_path}.")
         self.table_layouts = core.load_table_layouts(self.config_path)
         self.app_settings = core.load_app_settings(self.config_path)
         self.profiles, self.current_profile_name = core.load_formatting_profiles(self.config_path)
@@ -2388,6 +2442,10 @@ class DssQtMainWindow(QMainWindow):
         self.suppressed_timesheet_findings = core.load_named_suppressions(self.config_path, "suppressed_timesheet_findings")
         self.suppressed_parse_warnings = core.load_named_suppressions(self.config_path, "suppressed_parse_warnings")
         self.suppressed_workbook_health = core.load_named_suppressions(self.config_path, "suppressed_workbook_health")
+        core.record_startup_telemetry("Qt main window: persisted settings loaded.")
+        self._chrome_stylesheet = _build_qt_chrome_stylesheet(self.app_settings.ui_theme)
+        self.setStyleSheet(self._chrome_stylesheet)
+        core.record_startup_telemetry("Qt main window: stylesheet installed before child widgets.")
         self._cached_name_typo_warnings: list[core.NameTypoWarning] = []
         self._cached_name_typo_key: str | None = None
         self._timesheet_parse_cache: dict[tuple[Path, str], tuple[list[core.TimesheetRecord], list[core.TimesheetParseWarning]]] = {}
@@ -2422,16 +2480,20 @@ class DssQtMainWindow(QMainWindow):
         self._hash_alerted_paths: set[Path] = set()
         self._refresh_views_queued = False
         self._name_typo_manual_by_token: dict[int, bool] = {}
+        core.record_startup_telemetry("Qt main window: runtime state initialized.")
         self.hash_poll_timer = QTimer(self)
         self.updateCheckResultReady.connect(self._handle_update_check_result)
         self.updateCheckErrorRaised.connect(self._handle_update_check_error)
         self.updateDownloadSuccessReady.connect(self._handle_update_download_success)
         self.updateDownloadErrorRaised.connect(self._handle_update_download_error)
         self.updateDownloadProgressReady.connect(self._handle_update_download_progress)
+        core.record_startup_telemetry("Qt main window: signals connected; building UI.")
         self._build_ui()
+        core.record_startup_telemetry("Qt main window: UI built.")
         self._bind_shortcuts()
         self._apply_window_icon()
         self._sync_ui_from_state()
+        core.record_startup_telemetry("Qt main window: initial UI state synchronized.")
         self._start_hash_poll_timer()
         if self.source_paths:
             QTimer.singleShot(0, self.reload_data)
@@ -2444,27 +2506,40 @@ class DssQtMainWindow(QMainWindow):
         QTimer.singleShot(max(5, self.app_settings.update_check_delay_seconds) * 1000, self._auto_check_for_updates)
 
     def _build_ui(self) -> None:
+        core.record_startup_telemetry("Qt build UI: entered.")
         self.setWindowTitle(core.DISPLAY_APP_NAME)
         self.setMinimumSize(720, 700)
         self.main_scroll = QScrollArea()
         self.main_scroll.setWidgetResizable(True)
         self.main_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.main_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.main_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.main_scroll.setAlignment(Qt.AlignTop)
         self.setCentralWidget(self.main_scroll)
         root = QWidget()
-        root.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self._root_widget = root
+        root_policy = root.sizePolicy()
+        root_policy.setHorizontalPolicy(QSizePolicy.Ignored)
+        root_policy.setVerticalPolicy(QSizePolicy.Preferred)
+        root.setSizePolicy(root_policy)
         self.main_scroll.setWidget(root)
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(8, 8, 8, 8)
         root_layout.setSpacing(6)
+        core.record_startup_telemetry("Qt build UI: root scroll area ready.")
 
         self.add_button = QPushButton("Add DSSs")
         self.quick_add_button = QPushButton("Quick Add")
         self.remove_button = QPushButton("Remove DSSs")
         self.update_button = QPushButton("Refresh")
         self.export_button = QPushButton("Export View")
-        self.employee_filter = CheckListButton("All Employees", "Employees")
-        self.pf_filter = CheckListButton("All PFs", "PFs")
+        self.popup_settings = QSettings(str(self.app_root / "qt-layout.ini"), QSettings.IniFormat, self)
+        self.employee_filter = CheckListButton(
+            "All Employees", "Employees", width_settings=self.popup_settings, width_key="employee_popup_width",
+        )
+        self.pf_filter = CheckListButton(
+            "All PFs", "PFs", width_settings=self.popup_settings, width_key="pf_popup_width",
+        )
         self.source_label = QLabel("No workbook loaded")
         self.loading_label = QLabel("")
         self.progress_bar = QProgressBar()
@@ -2475,12 +2550,35 @@ class DssQtMainWindow(QMainWindow):
         self.percent_label.setVisible(False)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
+        for selector, maximum_width in (
+            (self.employee_filter, 120),
+            (self.pf_filter, 70),
+        ):
+            selector.setMinimumWidth(0)
+            selector.setMaximumWidth(maximum_width)
+            selector.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        for label, maximum_width in (
+            (self.source_label, 180),
+            (self.loading_label, 180),
+        ):
+            label.setMinimumWidth(0)
+            label.setMaximumWidth(maximum_width)
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.progress_bar.setMinimumWidth(90)
+        self.progress_bar.setMaximumWidth(240)
+        self.progress_bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.cancel_button.setMinimumWidth(0)
+        self.cancel_button.setMaximumWidth(90)
+        self.cancel_button.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        core.record_startup_telemetry("Qt build UI: top controls created.")
         top_button_font = QFont(self.font())
         top_button_font.setPointSize(max(8, top_button_font.pointSize() - 1))
         controls_box = QGroupBox("Workbook Controls")
         controls_layout = QGridLayout(controls_box)
         controls_layout.setHorizontalSpacing(4)
         controls_layout.setVerticalSpacing(4)
+        controls_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self._top_control_buttons = [
             self.add_button,
             self.quick_add_button,
@@ -2491,6 +2589,7 @@ class DssQtMainWindow(QMainWindow):
         for widget in self._top_control_buttons:
             widget.setFont(top_button_font)
             widget.setMinimumWidth(0)
+            widget.setMaximumWidth(125)
             widget.setMinimumHeight(30)
             widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             widget.setStyleSheet("padding: 3px 6px;")
@@ -2506,6 +2605,7 @@ class DssQtMainWindow(QMainWindow):
         filters_layout = QHBoxLayout(filters_box)
         filters_layout.setContentsMargins(6, 6, 6, 6)
         filters_layout.setSpacing(6)
+        filters_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         filters_layout.addWidget(QLabel("Employee"))
         filters_layout.addWidget(self.employee_filter)
         filters_layout.addWidget(QLabel("PF"))
@@ -2518,6 +2618,7 @@ class DssQtMainWindow(QMainWindow):
         load_layout = QHBoxLayout(load_box)
         load_layout.setContentsMargins(6, 6, 6, 6)
         load_layout.setSpacing(6)
+        load_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         load_layout.addWidget(self.source_label, 1)
         load_layout.addWidget(self.loading_label)
         load_layout.addWidget(self.progress_bar, 2)
@@ -2549,12 +2650,13 @@ class DssQtMainWindow(QMainWindow):
         overview_layout.addStretch(1)
         self.overview_box = overview_box
         self.overview_layout = overview_layout
+        core.record_startup_telemetry("Qt build UI: header groups created.")
 
         top_groups = QHBoxLayout()
         top_groups.setSpacing(8)
-        top_groups.addWidget(controls_box, 3)
-        top_groups.addWidget(filters_box, 2)
-        top_groups.addWidget(load_box, 3)
+        top_groups.addWidget(controls_box, 1)
+        top_groups.addWidget(filters_box, 1)
+        top_groups.addWidget(load_box, 1)
         self.top_groups_layout = top_groups
         root_layout.addLayout(top_groups)
         root_layout.addWidget(overview_box)
@@ -2571,9 +2673,21 @@ class DssQtMainWindow(QMainWindow):
         self.status_row_layout = status_row
         root_layout.addLayout(status_row)
 
+        for header_widget in (
+            controls_box,
+            filters_box,
+            load_box,
+            overview_box,
+            self.status_label,
+            self.quickload_hint_label,
+        ):
+            header_widget.setMinimumWidth(0)
+            header_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+
         self.group_tabs = QTabWidget()
         self.group_tabs.setMinimumHeight(0)
         root_layout.addWidget(self.group_tabs, 1)
+        core.record_startup_telemetry("Qt build UI: primary tabs container created.")
 
         self.data_tabs = QTabWidget()
         self.summary_tabs = QTabWidget()
@@ -2604,18 +2718,24 @@ class DssQtMainWindow(QMainWindow):
             (None, TableSpec("name_typos", "Name Typos", (("suppressed", "Suppressed"), ("employee", "Employee"), ("similar_employee", "Suggested Match"), ("similarity", "Similarity"), ("locations", "Locations")))),
             (self.report_tabs, TableSpec("audit_data_trail", "Audit Data Trail", (("source_file", "Source File"), ("pf_number", "PF#"), ("date", "Date"), ("sheet", "Sheet"), ("employee", "Employee"), ("st", "ST"), ("ot", "OT"), ("dt", "DT"), ("total", "Total"), ("expanded", "Expanded Hours"), ("source_ranges", "Source Ranges"), ("audit", "Audit")))),
         ]:
+            core.record_startup_telemetry(f"Qt build UI: creating table page {spec.table_id}.")
             page = DataTablePage(spec, theme, self.config_path, row_activate_callback=self._handle_table_row_activated)
             page.layoutChanged.connect(self._save_table_layout)
             if parent is not None:
                 parent.addTab(page, spec.title)
             self.pages[spec.table_id] = page
+            core.record_startup_telemetry(f"Qt build UI: table page {spec.table_id} ready.")
         self._build_report_page_toolbars()
         self._build_employee_summary_toolbar()
+        core.record_startup_telemetry("Qt build UI: report and summary toolbars ready.")
 
+        core.record_startup_telemetry("Qt build UI: creating email drafts page.")
         self.email_drafts_page = EmailDraftsPage(theme, self.config_path)
         self.email_drafts_page.preview_table.layoutChanged.connect(self._save_table_layout)
         self.report_tabs.addTab(self.email_drafts_page, "Email Drafts")
+        core.record_startup_telemetry("Qt build UI: email drafts page ready.")
 
+        core.record_startup_telemetry("Qt build UI: creating settings pages.")
         self.configuration_page = ConfigurationPage()
         self.configuration_page.set_job_note_rules_text(core.format_job_note_rules_text(self.job_note_rules))
         self.employees_page = EmployeesPage()
@@ -2623,7 +2743,9 @@ class DssQtMainWindow(QMainWindow):
         self.settings_tabs.addTab(self.configuration_page, "Configuration")
         self.settings_tabs.addTab(self.employees_page, "Employees")
         self.settings_tabs.addTab(self.formatting_page, "Formatting Rules")
+        core.record_startup_telemetry("Qt build UI: settings pages ready.")
 
+        core.record_startup_telemetry("Qt build UI: connecting actions.")
         self.add_button.clicked.connect(self.add_dss_files)
         self.quick_add_button.clicked.connect(self.quick_add_dss_files)
         self.remove_button.clicked.connect(self.remove_dss_files)
@@ -2656,40 +2778,147 @@ class DssQtMainWindow(QMainWindow):
         self.configuration_page.syncOutlookRequested.connect(self.sync_outlook_emails)
         self.configuration_page.checkNameTyposRequested.connect(self.check_name_typos_manually)
         self.configuration_page.showAppDataRequested.connect(self.show_app_data_folder)
-        self.group_tabs.currentChanged.connect(lambda _index: self._refresh_export_button_state())
-        self.data_tabs.currentChanged.connect(lambda _index: self._refresh_export_button_state())
-        self.summary_tabs.currentChanged.connect(lambda _index: self._refresh_export_button_state())
-        self.report_tabs.currentChanged.connect(lambda _index: self._refresh_export_button_state())
+        self.group_tabs.currentChanged.connect(lambda _index: self._handle_visible_tab_changed())
+        self.data_tabs.currentChanged.connect(lambda _index: self._handle_visible_tab_changed())
+        self.summary_tabs.currentChanged.connect(lambda _index: self._handle_visible_tab_changed())
+        self.report_tabs.currentChanged.connect(lambda _index: self._handle_visible_tab_changed())
+        self.settings_tabs.currentChanged.connect(lambda _index: self._handle_visible_tab_changed())
+        self.configuration_page.appearance_box.toggled.connect(lambda _checked: self._queue_outer_scroll_layout_sync())
+        core.record_startup_telemetry("Qt build UI: actions connected.")
         self._apply_responsive_layouts()
+        core.record_startup_telemetry("Qt build UI: responsive layout synchronized.")
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self._apply_responsive_layouts()
+        self._queue_outer_scroll_layout_sync()
 
     def _apply_responsive_layouts(self) -> None:
         available_width = self.main_scroll.viewport().width() if hasattr(self, "main_scroll") else self.width()
-        stack_top_groups = available_width < 1180
-        stack_secondary_rows = available_width < 900
-        stack_overview = available_width < 980
+        stack_secondary_rows = available_width < 820
 
-        self.top_groups_layout.setDirection(
-            QBoxLayout.TopToBottom if stack_top_groups else QBoxLayout.LeftToRight
-        )
+        self.top_groups_layout.setDirection(QBoxLayout.LeftToRight)
         self.filters_layout.setDirection(
             QBoxLayout.TopToBottom if stack_secondary_rows else QBoxLayout.LeftToRight
         )
         self.load_layout.setDirection(
             QBoxLayout.TopToBottom if stack_secondary_rows else QBoxLayout.LeftToRight
         )
-        self.status_row_layout.setDirection(
-            QBoxLayout.TopToBottom if stack_secondary_rows else QBoxLayout.LeftToRight
-        )
-        self.overview_layout.setDirection(
-            QBoxLayout.TopToBottom if stack_overview else QBoxLayout.LeftToRight
-        )
+        load_stretches = (0, 0, 0, 0) if stack_secondary_rows else (1, 0, 2, 0)
+        for index, stretch in enumerate(load_stretches):
+            self.load_layout.setStretch(index, stretch)
+        self.status_row_layout.setDirection(QBoxLayout.LeftToRight)
+        self.overview_layout.setDirection(QBoxLayout.LeftToRight)
 
-        self.quickload_hint_label.setMaximumWidth(320 if stack_secondary_rows else 260)
+        self.quickload_hint_label.setMaximumWidth(260)
         self._reflow_top_control_buttons(available_width)
+        self._queue_outer_scroll_layout_sync()
+
+    def _handle_visible_tab_changed(self) -> None:
+        self._refresh_export_button_state()
+        self._queue_outer_scroll_layout_sync()
+
+    def _queue_outer_scroll_layout_sync(self) -> None:
+        if getattr(self, "_outer_scroll_layout_sync_queued", False):
+            return
+        self._outer_scroll_layout_sync_queued = True
+        QTimer.singleShot(0, self._sync_outer_scroll_layout)
+
+    def _invalidate_outer_scroll_geometry(self) -> None:
+        self._outer_scroll_layout_sync_queued = False
+        root = getattr(self, "_root_widget", None)
+        if root is None:
+            return
+        layout = root.layout()
+        if layout is not None:
+            layout.invalidate()
+        for widget in (
+            self.group_tabs,
+            self.data_tabs,
+            self.summary_tabs,
+            self.report_tabs,
+            self.settings_tabs,
+        ):
+            widget.updateGeometry()
+        root.updateGeometry()
+
+    @staticmethod
+    def _tab_chrome_height(tabs: QTabWidget) -> int:
+        margins = tabs.contentsMargins()
+        frame_width = tabs.style().pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth, None, tabs)
+        return tabs.tabBar().sizeHint().height() + margins.top() + margins.bottom() + (max(0, frame_width) * 2)
+
+    def _sync_outer_scroll_layout(self) -> None:
+        self._invalidate_outer_scroll_geometry()
+
+        tab_widgets = (
+            self.group_tabs,
+            self.data_tabs,
+            self.summary_tabs,
+            self.report_tabs,
+            self.settings_tabs,
+        )
+        for tabs in tab_widgets:
+            tabs.setMinimumWidth(0)
+            policy = tabs.sizePolicy()
+            policy.setHorizontalPolicy(QSizePolicy.Ignored)
+            tabs.setSizePolicy(policy)
+
+        viewport_height = max(1, self.main_scroll.viewport().height())
+        root = self._root_widget
+        layout = root.layout()
+        if layout is not None and self.isVisible():
+            # Activating during construction crashes native Qt; the visible tree is safe to refresh.
+            layout.activate()
+        group_index = layout.indexOf(self.group_tabs) if layout is not None else -1
+        if layout is not None and group_index >= 0:
+            top_height = layout.contentsMargins().top()
+            top_height += sum(
+                max(0, layout.itemAt(index).sizeHint().height())
+                for index in range(group_index)
+            )
+            top_height += max(0, layout.spacing()) * group_index
+        else:
+            top_height = max(0, self.group_tabs.geometry().top())
+        bottom_margin = layout.contentsMargins().bottom() if layout is not None else 0
+        available_branch_height = max(180, viewport_height - top_height - bottom_margin)
+        outer_chrome_height = self._tab_chrome_height(self.group_tabs)
+
+        inner_tabs = self.group_tabs.currentWidget()
+        group_height = available_branch_height
+        if isinstance(inner_tabs, QTabWidget):
+            page = inner_tabs.currentWidget()
+            inner_chrome_height = self._tab_chrome_height(inner_tabs)
+            page_available_height = max(
+                120,
+                available_branch_height - outer_chrome_height - inner_chrome_height,
+            )
+            page_height = page_available_height
+            if page is not None:
+                if isinstance(page, DataTablePage):
+                    if page.model.rowCount() > 0:
+                        page_height = max(
+                            page_available_height,
+                            viewport_height - outer_chrome_height - inner_chrome_height,
+                        )
+                else:
+                    page_height = max(
+                        page_available_height,
+                        page.sizeHint().height(),
+                        page.minimumSizeHint().height(),
+                    )
+            inner_height = page_height + inner_chrome_height
+            inner_tabs.setFixedHeight(inner_height)
+            group_height = max(available_branch_height, inner_height + outer_chrome_height)
+
+        self.group_tabs.setFixedHeight(group_height)
+        root_height = max(viewport_height, top_height + group_height + bottom_margin)
+        root.setMinimumWidth(0)
+        root_policy = root.sizePolicy()
+        root_policy.setHorizontalPolicy(QSizePolicy.Ignored)
+        root.setSizePolicy(root_policy)
+        root.setFixedHeight(root_height)
+        root.updateGeometry()
 
     def _reflow_top_control_buttons(self, available_width: int) -> None:
         if available_width < 760:
@@ -2705,9 +2934,7 @@ class DssQtMainWindow(QMainWindow):
         for index, widget in enumerate(self._top_control_buttons):
             row = index // columns
             column = index % columns
-            self.controls_layout.addWidget(widget, row, column)
-        for column in range(columns):
-            self.controls_layout.setColumnStretch(column, 1)
+            self.controls_layout.addWidget(widget, row, column, Qt.AlignLeft)
 
     def _build_employee_summary_toolbar(self) -> None:
         page = self.pages["employee_daily_pf"]
@@ -3086,7 +3313,10 @@ class DssQtMainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.setPalette(_build_forced_qt_palette(theme))
-        self.setStyleSheet(_build_qt_chrome_stylesheet(theme))
+        stylesheet = _build_qt_chrome_stylesheet(theme)
+        if stylesheet != self._chrome_stylesheet:
+            self._chrome_stylesheet = stylesheet
+            self.setStyleSheet(stylesheet)
 
     def _sync_reports_alert_chrome(
         self,
@@ -3129,8 +3359,8 @@ class DssQtMainWindow(QMainWindow):
             employees = len(self._managed_employee_names())
             pf_count = len({core.display_pf_number(record.pf_number) for record in self.current_data.daily_records if core.display_pf_number(record.pf_number)})
             unsuppressed_review = (
-                sum(1 for item in core.find_error_findings(self.current_data.daily_records, self._active_profile()) if not self._is_row_suppressed("error_report", core.error_finding_suppression_key(item)))
-                + sum(1 for item in self._build_timesheet_findings(self._daily_records_filtered()) if not self._is_row_suppressed("timesheet_checks", core.timesheet_comparison_suppression_key(item)))
+                sum(1 for item in core.build_error_findings(self.current_data.daily_records, self._active_profile()) if not self._is_row_suppressed("error_report", core.error_finding_suppression_key(item)))
+                + sum(1 for item in self._build_timesheet_findings() if not self._is_row_suppressed("timesheet_checks", core.timesheet_comparison_suppression_key(item)))
                 + sum(1 for warning in self._current_parse_warnings() if not self._is_row_suppressed("parse_warnings", core.sheet_parse_warning_suppression_key(warning)))
                 + sum(1 for item in self.current_data.workbook_health if not self._is_row_suppressed("workbook_health", core.workbook_health_suppression_key(item)))
                 + sum(1 for warning in self._current_name_typo_warnings() if not self._is_row_suppressed("name_typos", core.typo_warning_key(warning.employee, warning.similar_employee)))
@@ -3187,21 +3417,21 @@ class DssQtMainWindow(QMainWindow):
             if self._display_employee_name(warning.employee).casefold() != self._display_employee_name(warning.similar_employee).casefold()
         ]
 
-    def _build_timesheet_findings(self, filtered_records: list[core.DailyRecord]) -> list[core.TimesheetComparisonFinding]:
+    def _build_timesheet_findings(self) -> list[core.TimesheetComparisonFinding]:
         root = Path(self.app_settings.timesheet_library_root.strip()).expanduser() if self.app_settings.timesheet_library_root.strip() else None
-        if root is None or not root.exists() or not root.is_dir():
+        if self.current_data is None or root is None or not root.is_dir():
             return []
         selected_employee = self.app_settings.timesheet_review_employee.strip().casefold()
         records_by_employee_week: dict[tuple[str, date], list[core.DailyRecord]] = {}
         matched_selected_employee = not selected_employee
-        for record in filtered_records:
-            display_employee = self._display_employee_name(record.employee).strip()
-            if selected_employee and display_employee.casefold() != selected_employee:
+        for raw_record in self.current_data.daily_records:
+            record = self._display_record(raw_record)
+            if selected_employee and record.employee.strip().casefold() != selected_employee:
                 continue
             matched_selected_employee = True
             records_by_employee_week.setdefault((record.employee, core.monday_week_start(record.work_date)), []).append(record)
         if selected_employee and not matched_selected_employee:
-            reference_date = min((record.work_date for record in filtered_records), default=date.today())
+            reference_date = min((record.work_date for record in self.current_data.daily_records), default=date.today())
             week_start = core.monday_week_start(reference_date)
             week_end = week_start + timedelta(days=6)
             return [
@@ -3216,7 +3446,7 @@ class DssQtMainWindow(QMainWindow):
                         "does not match any currently loaded DSS employee rows."
                     ),
                     details=(
-                        "Check the selected employee name, current employee merges, and any active employee filters. "
+                        "Check the selected employee name and current employee merges. "
                         "Leaving the setting blank checks all loaded employees."
                     ),
                 )
@@ -3408,22 +3638,6 @@ class DssQtMainWindow(QMainWindow):
                 self._merge_employee_alias(source_name, target_name)
         self.refresh_views()
 
-    def _build_name_typo_warnings(self, employee_names: list[str], daily_records: list[core.DailyRecord], address_book_names: list[str] | None = None) -> list[core.NameTypoWarning]:
-        names_to_check = [
-            employee
-            for employee in employee_names
-            if not self.employee_emails.get(employee, "").strip() and employee not in self.missing_email_suppressions
-        ]
-        warnings: list[core.NameTypoWarning] = []
-        if names_to_check:
-            warnings.extend(core.find_potential_name_typos(names_to_check, employee_names, daily_records))
-            if address_book_names:
-                warnings.extend(core.find_address_book_name_typos(names_to_check, address_book_names, daily_records))
-        else:
-            warnings.extend(core.find_similar_employee_name_pairs(employee_names, daily_records))
-        warnings.extend(core.find_outlook_display_name_typos(employee_names, self.employee_outlook_display_names, daily_records))
-        return warnings
-
     def _daily_records_filtered(self) -> list[core.DailyRecord]:
         if not self.current_data:
             return []
@@ -3451,6 +3665,7 @@ class DssQtMainWindow(QMainWindow):
             self.email_drafts_page.preview_table.set_rows([])
             self.email_drafts_page.set_weeks([])
             self._sync_reports_alert_chrome(False, False, False, False, False)
+            self._queue_outer_scroll_layout_sync()
             return
 
         filtered_records = self._daily_records_filtered()
@@ -3472,7 +3687,7 @@ class DssQtMainWindow(QMainWindow):
         week_totals = core.build_week_totals(combined_weekly)
         pf_totals = core.build_pf_totals(filtered_records)
         findings = core.build_error_findings(filtered_records, profile)
-        timesheet_findings = self._build_timesheet_findings(filtered_records)
+        timesheet_findings = self._build_timesheet_findings()
         name_typo_warnings = self._current_name_typo_warnings()
         week_starts = sorted({record.week_start for record in combined_weekly}, reverse=True)
 
@@ -3868,6 +4083,7 @@ class DssQtMainWindow(QMainWindow):
             bool(unsuppressed_timesheet_count),
         )
         self._refresh_overview_labels()
+        self._queue_outer_scroll_layout_sync()
 
     def _refresh_email_preview(self, filtered_records: list[core.DailyRecord]) -> None:
         week_start = self.email_drafts_page.selected_week_start()
@@ -4005,6 +4221,8 @@ class DssQtMainWindow(QMainWindow):
         self.quick_add_button.setEnabled(not busy)
         self.remove_button.setEnabled(has_sources and not busy)
         self.update_button.setEnabled(has_sources and not busy)
+        self.configuration_page.sync_outlook_button.setEnabled(self.current_data is not None and not load_active and not outlook_active)
+        self.configuration_page.check_name_typos_button.setEnabled(self.current_data is not None and not load_active and not typo_active)
         self.employee_filter.setEnabled(not ui_locked)
         self.pf_filter.setEnabled(not ui_locked)
         self.group_tabs.setEnabled(True)
@@ -4148,6 +4366,7 @@ class DssQtMainWindow(QMainWindow):
         else:
             self._quickload_session = False
         self._hash_alerted_paths.clear()
+        self._timesheet_parse_cache.clear()
         self.progress_bar.setValue(0)
         self.percent_label.setText("0.0%")
         self.loading_label.setText("Loading...")
@@ -4235,7 +4454,11 @@ class DssQtMainWindow(QMainWindow):
         self.load_worker = None
         self.load_thread = None
         self._quickload_session = False
-        self._set_loading_state(False, f"Loaded {len(tracker_data.source_paths)} DSS workbook(s)")
+        self._set_loading_state(
+            False,
+            f"Loaded {len(tracker_data.source_paths)} DSS workbook(s) | "
+            f"Reloaded: {len(tracker_data.reloaded_paths)} | Unchanged: {len(tracker_data.reused_paths)}",
+        )
         self._refresh_source_status_labels()
         self._refresh_filters()
         self._refresh_employee_page()
@@ -4243,12 +4466,6 @@ class DssQtMainWindow(QMainWindow):
         self._queue_refresh_overview_labels()
         if tracker_data.reloaded_paths:
             QTimer.singleShot(0, lambda: self._start_name_typo_refresh(manual=False))
-        if tracker_data.reloaded_paths or tracker_data.reused_paths:
-            QMessageBox.information(
-                self,
-                "Update View",
-                f"Reloaded: {len(tracker_data.reloaded_paths)}\nUnchanged: {len(tracker_data.reused_paths)}",
-            )
 
     def _on_load_failed(self, token: int, message: str) -> None:
         if token != self._active_load_token:
@@ -4499,7 +4716,6 @@ class DssQtMainWindow(QMainWindow):
         if updated:
             self._invalidate_name_typo_cache()
             self._refresh_employee_page()
-            self.refresh_views()
 
     def _on_name_typo_refresh_progress(self, token: int, fraction: float, message: str) -> None:
         if token != self._active_name_typo_token:
@@ -4540,7 +4756,7 @@ class DssQtMainWindow(QMainWindow):
         self,
         token: int,
         results: dict[str, core.OutlookResolution],
-        address_book_names: list[str],
+        _address_book_names: list[str],
         queried_names: list[str],
         cache_applied: int,
     ) -> None:
@@ -4561,37 +4777,22 @@ class DssQtMainWindow(QMainWindow):
             self._invalidate_name_typo_cache()
         core.save_employee_emails(self.config_path, self.employee_emails, self.employee_outlook_display_names)
         core.save_outlook_lookup_cache(self.config_path, self.outlook_lookup_cache)
-        if self.load_worker is None:
-            self.progress_bar.setRange(0, 1000)
-            self.progress_bar.setValue(1000)
-            self.percent_label.setText("100.0%")
-            self.loading_label.setText("")
-            self._set_loading_state(False, f"Matched emails: {updated + cache_applied}")
-        self._refresh_employee_page()
-        warnings: list[core.NameTypoWarning] = []
-        if not self.app_settings.disable_name_typo_notifications:
-            warnings = self._build_name_typo_warnings(self._managed_employee_names(), self.current_data.daily_records if self.current_data else [], address_book_names)
-        self._set_cached_name_typo_warnings(warnings)
-        self._refresh_overview_labels()
-        self._queue_refresh_views()
         missing_after = sum(
             1
             for employee in self._managed_employee_names()
             if not self.employee_emails.get(employee, "").strip() and employee not in self.missing_email_suppressions
         )
-        unsuppressed_warnings = [
-            warning
-            for warning in warnings
-            if core.typo_warning_key(warning.employee, warning.similar_employee) not in self.ignored_name_typos
-        ]
-        message = (
-            f"Matched emails from Outlook: {updated}\n"
-            f"Matched emails from cache: {cache_applied}\n"
-            f"Still missing: {missing_after}"
-        )
-        if unsuppressed_warnings and not self.app_settings.disable_name_typo_notifications:
-            message += f"\nName typo warnings: {len(unsuppressed_warnings)} (see Reports > Name Typos)"
-        QMessageBox.information(self, "Outlook Email Sync", message)
+        if self.load_worker is None:
+            matched = sum(bool(resolution.email.strip()) for resolution in results.values()) + cache_applied
+            self.progress_bar.setValue(1000)
+            self.percent_label.setText("100.0%")
+            self.loading_label.setText("")
+            self._set_loading_state(
+                False, f"Outlook sync complete | Matched: {matched} | Still missing: {missing_after}",
+            )
+        self._refresh_employee_page()
+        self._queue_refresh_views()
+        QTimer.singleShot(0, lambda: self._start_name_typo_refresh(manual=False, lookup_outlook=False))
 
     def _on_outlook_sync_failed(self, token: int, message: str) -> None:
         if token != self._active_outlook_token:
@@ -4670,21 +4871,32 @@ class DssQtMainWindow(QMainWindow):
             return
         columns, rows = table.export_rows()
         visible_pairs = [pair for pair in table.columns if pair[0] in columns]
-        if selected_filter.endswith(".csv") or export_path.lower().endswith(".csv"):
-            with open(export_path, "w", newline="", encoding="utf-8") as handle:
-                writer = csv.writer(handle)
-                writer.writerow([label for _key, label in visible_pairs])
+        target = Path(export_path)
+        if not target.suffix:
+            target = target.with_suffix(".csv" if selected_filter.startswith("CSV") else ".xlsx")
+        try:
+            if target.suffix.casefold() == ".csv":
+                with target.open("x", newline="", encoding="utf-8") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow([label for _key, label in visible_pairs])
+                    for row in rows:
+                        writer.writerow([row.get(key, "") for key, _label in visible_pairs])
+            else:
+                workbook = Workbook()
+                worksheet = workbook.active
+                worksheet.title = table.spec.title[:31]
+                worksheet.append([label for _key, label in visible_pairs])
                 for row in rows:
-                    writer.writerow([row.get(key, "") for key, _label in visible_pairs])
-        else:
-            workbook = Workbook()
-            worksheet = workbook.active
-            worksheet.title = table.spec.title[:31]
-            worksheet.append([label for _key, label in visible_pairs])
-            for row in rows:
-                worksheet.append([row.get(key, "") for key, _label in visible_pairs])
-            workbook.save(export_path)
-        QMessageBox.information(self, "Export Current View", f"Exported:\n{export_path}")
+                    worksheet.append([row.get(key, "") for key, _label in visible_pairs])
+                with target.open("xb") as handle:
+                    workbook.save(handle)
+        except FileExistsError:
+            QMessageBox.warning(self, "Export Current View", "That file already exists. Choose a new filename for the export.")
+            return
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Current View", f"Could not export the current view.\n\n{exc}")
+            return
+        QMessageBox.information(self, "Export Current View", f"Exported:\n{target}")
 
     def clear_cached_dss(self) -> None:
         deleted = core.clear_cache_files(self.cache_dir)
@@ -4693,6 +4905,11 @@ class DssQtMainWindow(QMainWindow):
         QMessageBox.information(self, "Configuration", f"Deleted {deleted} cached DSS file(s).")
 
     def clear_stored_emails(self) -> None:
+        if QMessageBox.question(
+            self, "Clear Stored Emails",
+            "Delete saved employee email addresses and Outlook lookup results? Employee names and notes will be kept.",
+        ) != QMessageBox.Yes:
+            return
         self.employee_emails = {}
         self.employee_outlook_display_names = {}
         self.outlook_lookup_cache = {}
@@ -4704,7 +4921,10 @@ class DssQtMainWindow(QMainWindow):
     def clear_all_stored_data(self) -> None:
         if QMessageBox.question(self, "Clear All Stored Data", "Delete cached DSS data, emails, groups, notes, templates, layouts, and app settings?") != QMessageBox.Yes:
             return
+        self.cancel_active_work(message="")
         core.clear_cache_files(self.cache_dir)
+        self.popup_settings.clear()
+        self.popup_settings.sync()
         if self.config_path.exists():
             self.config_path.unlink(missing_ok=True)
         self.current_data = None
@@ -4739,6 +4959,10 @@ class DssQtMainWindow(QMainWindow):
         self._sync_ui_from_state()
 
     def reset_settings(self) -> None:
+        if QMessageBox.question(
+            self, "Reset Settings", "Restore application settings and formatting profiles to their defaults?",
+        ) != QMessageBox.Yes:
+            return
         self.app_settings = core.AppSettings()
         self.profiles = core.default_formatting_profiles()
         self.current_profile_name = core.DEFAULT_PROFILE_NAME
@@ -4997,7 +5221,17 @@ class DssQtMainWindow(QMainWindow):
     def check_name_typos_manually(self) -> None:
         self._start_name_typo_refresh(manual=True)
 
-    def _start_name_typo_refresh(self, *, manual: bool) -> None:
+    def _start_name_typo_refresh(self, *, manual: bool, lookup_outlook: bool = True) -> None:
+        if not manual and self.app_settings.disable_name_typo_notifications:
+            return
+        if self.load_worker is not None:
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "Check Name Typos",
+                    "DSS data is still loading. Please run the name typo check after the load finishes.",
+                )
+            return
         if self.current_data is None or not self._managed_employee_names():
             if manual:
                 QMessageBox.information(self, "Check Name Typos", "Load DSS data first.")
@@ -5027,10 +5261,15 @@ class DssQtMainWindow(QMainWindow):
             self.missing_email_suppressions,
             self.employee_outlook_display_names,
             self.outlook_lookup_cache,
+            lookup_outlook=lookup_outlook,
         )
         self.name_typo_worker = worker
         worker.progressChanged.connect(lambda fraction, message, current_token=token: self._on_name_typo_refresh_progress(current_token, fraction, message))
-        worker.finished.connect(lambda warnings, cache_updates, current_token=token: self._on_name_typo_refresh_finished(current_token, warnings, cache_updates))
+        worker.finished.connect(
+            lambda warnings, cache_updates, current_token=token: self._on_name_typo_refresh_finished(
+                current_token, warnings, cache_updates, lookup_outlook=lookup_outlook,
+            )
+        )
         worker.failed.connect(lambda message, current_token=token: self._on_name_typo_refresh_failed(current_token, message))
         worker.cancelled.connect(lambda current_token=token: self._on_name_typo_refresh_cancelled(current_token))
         self.name_typo_thread = threading.Thread(target=worker.run, daemon=True)
@@ -5046,6 +5285,8 @@ class DssQtMainWindow(QMainWindow):
         token: int,
         warnings: list[core.NameTypoWarning],
         cache_updates: dict[str, core.OutlookLookupCacheEntry],
+        *,
+        lookup_outlook: bool,
     ) -> None:
         if token != self._active_name_typo_token:
             return
@@ -5055,6 +5296,8 @@ class DssQtMainWindow(QMainWindow):
         self.outlook_lookup_cache = dict(cache_updates)
         core.save_outlook_lookup_cache(self.config_path, self.outlook_lookup_cache)
         self._set_cached_name_typo_warnings(warnings)
+        if not lookup_outlook:
+            self._cached_name_typo_key = None
         self.refresh_views()
         self.loading_label.setText("")
         self._set_loading_state(False, f"Name typo refresh complete: {len(warnings)} warning(s)")
@@ -5440,6 +5683,82 @@ def launch_qt_app(initial_source: list[Path] | None = None) -> int:
     app.setPalette(_build_forced_qt_palette(core.DEFAULT_UI_THEME))
     if os.name == "nt" and getattr(sys, "frozen", False):
         core._windows_set_explicit_app_user_model_id()
+    core.record_startup_telemetry("Qt launch: QApplication initialized.")
     window = DssQtMainWindow(initial_source=initial_source)
-    window.show()
-    return app.exec()
+    setattr(app, "_dss_tools_main_window", window)
+    core.record_startup_telemetry(
+        "Qt launch: main window constructed "
+        f"size={window.size().width()}x{window.size().height()} "
+        f"minimum={window.minimumSize().width()}x{window.minimumSize().height()}."
+    )
+    _show_main_window(window)
+    exit_code = app.exec()
+    core.record_startup_telemetry(f"Qt launch: event loop exited with code {exit_code}.")
+    return exit_code
+
+
+def _show_main_window(window: DssQtMainWindow) -> None:
+    screen = QGuiApplication.screenAt(window.pos()) or QGuiApplication.primaryScreen()
+    if screen is not None:
+        available = screen.availableGeometry()
+        target_width = min(max(1100, window.minimumWidth()), max(720, available.width() - 80))
+        target_height = min(max(760, window.minimumHeight()), max(520, available.height() - 80))
+        window.resize(target_width, target_height)
+        window.move(
+            available.x() + max(0, (available.width() - target_width) // 2),
+            available.y() + max(0, (available.height() - target_height) // 2),
+        )
+    window.showNormal()
+    window.raise_()
+    window.activateWindow()
+    QTimer.singleShot(50, window._apply_responsive_layouts)
+    QApplication.processEvents()
+    core.record_startup_telemetry(_window_telemetry("Qt launch: showNormal requested", window))
+    QTimer.singleShot(750, lambda: _verify_main_window_visible(window))
+
+
+def _verify_main_window_visible(window: DssQtMainWindow) -> None:
+    window._apply_responsive_layouts()
+    if not window.isVisible():
+        core.record_startup_telemetry(_window_telemetry("Qt launch: window hidden after show; forcing visible", window))
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+        QApplication.processEvents()
+    else:
+        core.record_startup_telemetry(_window_telemetry("Qt launch: window visible after startup", window))
+
+
+def _window_telemetry(prefix: str, window: DssQtMainWindow) -> str:
+    geometry = window.geometry()
+    frame = window.frameGeometry()
+    return (
+        f"{prefix}; "
+        f"visible={window.isVisible()} active={window.isActiveWindow()} "
+        f"minimized={window.isMinimized()} maximized={window.isMaximized()} "
+        f"geometry={geometry.x()},{geometry.y()},{geometry.width()}x{geometry.height()} "
+        f"frame={frame.x()},{frame.y()},{frame.width()}x{frame.height()}."
+    )
+
+
+def qt_smoke_test() -> int:
+    """Verify the packaged Qt modules can initialize without falling back to Tk.
+
+    Keep this intentionally lighter than constructing the full main window. It is run
+    by the local/CI build scripts, where a hung native Qt teardown is worse than a
+    conservative packaging failure.
+    """
+    _configure_forced_qt_software_rendering()
+    app_root, cache_dir = core.ensure_app_directories()
+    core.record_startup_telemetry(f"Qt smoke test: app data ready at {app_root}; cache={cache_dir}.")
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setPalette(_build_forced_qt_palette(core.DEFAULT_UI_THEME))
+    probe = QProgressBar()
+    probe.setRange(0, 1000)
+    probe.setValue(500)
+    probe.setStyleSheet(_build_qt_chrome_stylesheet(core.DEFAULT_UI_THEME))
+    probe.deleteLater()
+    app.processEvents()
+    app.quit()
+    return 0

@@ -69,7 +69,7 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "pyinstaller>=6.6" "openpyxl>=3.1,<4" "pywin32>=306" "PySide6>=6.8,<7" "pillow>=10,<12"
+          pip install "pyinstaller>=6.6" "openpyxl>=3.1,<4" "pywin32>=306" "PySide6_Essentials>=6.8,<7" "pillow>=10,<12"
 
       - name: Write bundled version for frozen executable
         shell: bash
@@ -108,16 +108,21 @@ jobs:
           $ico = Join-Path $root "dss_tools.ico"
           $upArgs = @(
             "--noconsole", "--onefile", "--name", "DSSToolsUpdater",
+            "--noconfirm",
             "--uac-admin", "--collect-all", "tkinter",
             "--icon", "dss_tools.ico", "--add-data", "dss_tools.ico;."
           )
-          pyinstaller @upArgs (Join-Path $root "dss_tools_updater.py")
+          python -m PyInstaller @upArgs (Join-Path $root "dss_tools_updater.py")
           $upExe = Join-Path $root "dist\DSSToolsUpdater.exe"
           if (-not (Test-Path -LiteralPath $upExe)) { throw "DSSToolsUpdater.exe was not produced." }
           $args = @(
             "--noconsole", "--onedir", "--name", "DSSTools",
+            "--noconfirm",
             "--collect-all", "pywin32",
-            "--collect-all", "PySide6",
+            "--hidden-import", "dss_qt_app",
+            "--hidden-import", "PySide6.QtCore",
+            "--hidden-import", "PySide6.QtGui",
+            "--hidden-import", "PySide6.QtWidgets",
             "--hidden-import", "dss_tools_updater",
             "--add-data", "dss_app_version.txt;."
           )
@@ -125,9 +130,26 @@ jobs:
             throw "dss_tools.ico missing; ensure step must run before PyInstaller."
           }
           $args += @("--icon", "dss_tools.ico", "--add-data", "dss_tools.ico;.")
-          pyinstaller @args (Join-Path $root "dss_hours_tracker.py")
+          python -m PyInstaller @args (Join-Path $root "dss_hours_tracker.py")
           $mainExe = Join-Path $root "dist\DSSTools\DSSTools.exe"
           if (-not (Test-Path -LiteralPath $mainExe)) { throw "DSSTools.exe was not produced under dist\\DSSTools." }
+          $smokeRoot = Join-Path $root "dist\smoke-appdata"
+          if (Test-Path -LiteralPath $smokeRoot) {
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+          $startInfo.FileName = $mainExe
+          $startInfo.Arguments = "--qt-smoke-test"
+          $startInfo.UseShellExecute = $false
+          $startInfo.CreateNoWindow = $true
+          $startInfo.Environment["DSS_TOOLS_APPDATA_ROOT"] = $smokeRoot
+          $smoke = [System.Diagnostics.Process]::Start($startInfo)
+          if (-not $smoke.WaitForExit(30000)) {
+            Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
+            throw "Packaged DSS Tools Qt smoke test timed out after 30 seconds."
+          }
+          if ($smoke.ExitCode -ne 0) { throw "Packaged DSS Tools failed the Qt smoke test (exit $($smoke.ExitCode))." }
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

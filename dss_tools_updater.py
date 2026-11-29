@@ -6,9 +6,10 @@ After the main app exits, this helper (frozen as ``DSSToolsUpdater.exe``) can:
 2. Silently uninstall the previous Inno-installed build (registry ``{AppId}_is1`` when present,
    otherwise enumerate ``Uninstall`` for a matching DSS Tools Inno entry).
 3. Remove transient data under ``%LOCALAPPDATA%\\DSSTools`` (everything except
-   ``dss_hours_tracker_config.json``, including cache, updates, copied updater exe, logs).
+   ``dss_hours_tracker_config.json``; the ``updates`` folder is preserved until install succeeds).
 4. Run the new ``DSSToolsSetup.exe`` with Inno silent flags so the previous install
    directory and Start-menu layout are reused where possible.
+5. After a successful install, clear downloaded installer files from the app update folder.
 
 CLI (frozen)::
 
@@ -54,6 +55,8 @@ INNO_INSTALL_SILENT_FLAGS = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "
 PARENT_TERMINATION_MAX_ATTEMPTS = 5
 PARENT_TERMINATION_RETRY_DELAY_SECONDS = 1.0
 PARENT_TERMINATION_FINAL_WAIT_SECONDS = 30.0
+UPDATE_DIRNAME = "updates"
+INSTALLER_EXTENSIONS = (".exe", ".msi", ".msix", ".msixbundle")
 
 
 def _windows_hidden_subprocess_kwargs(extra_creationflags: int = 0) -> dict:
@@ -528,7 +531,7 @@ def _run_command_with_smoothed_progress(
     return int(proc.returncode or 0)
 
 
-def clean_transient_app_data(app_root: Path, log: CallableLog) -> None:
+def clean_transient_app_data(app_root: Path, log: CallableLog, *, preserve_updates_dir: bool = False) -> None:
     """Remove everything under *app_root* except ``dss_hours_tracker_config.json``.
 
     That config file is the persistence boundary for user settings and long-lived user
@@ -539,9 +542,13 @@ def clean_transient_app_data(app_root: Path, log: CallableLog) -> None:
     if not app_root.is_dir():
         return
     preserve = {CONFIG_FILENAME.casefold()}
+    if preserve_updates_dir:
+        preserve.add(UPDATE_DIRNAME.casefold())
     for child in sorted(app_root.iterdir(), key=lambda p: p.name.casefold()):
         name_cf = child.name.casefold()
         if name_cf in preserve:
+            if preserve_updates_dir and name_cf == UPDATE_DIRNAME.casefold():
+                log(f"Preserved installer cache until install succeeds: {child.name}\\")
             continue
         if child.resolve() == this_exe:
             log(f"Skip deleting running updater: {child}")
@@ -555,6 +562,40 @@ def clean_transient_app_data(app_root: Path, log: CallableLog) -> None:
                 log(f"Removed file: {child.name}")
         except OSError as exc:
             log(f"Could not remove {child}: {exc}")
+
+
+def clear_downloaded_installers(app_root: Path, log: CallableLog, *, keep_latest: int = 0) -> int:
+    deleted = 0
+    updates_dir = app_root / UPDATE_DIRNAME
+    if keep_latest < 0:
+        keep_latest = 0
+    if not updates_dir.is_dir():
+        return deleted
+    installer_paths = sorted(
+        [
+            path
+            for path in updates_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in INSTALLER_EXTENSIONS
+        ],
+        key=lambda path: (path.stat().st_mtime, path.name.casefold()),
+        reverse=True,
+    )
+    for index, installer_path in enumerate(installer_paths):
+        if index < keep_latest:
+            continue
+        try:
+            installer_path.unlink()
+            deleted += 1
+            log(f"Removed downloaded installer: {installer_path.name}")
+        except OSError as exc:
+            log(f"Could not remove downloaded installer {installer_path}: {exc}")
+    try:
+        if updates_dir.is_dir() and not any(updates_dir.iterdir()):
+            updates_dir.rmdir()
+            log(f"Removed empty installer cache folder: {updates_dir.name}\\")
+    except OSError as exc:
+        log(f"Could not remove empty installer cache folder {updates_dir}: {exc}")
+    return deleted
 
 
 def schedule_delete_path_windows(path: Path) -> None:
@@ -799,7 +840,7 @@ class UpdateMiniApp(tk.Tk):
             if app_root is not None:
                 self.after(0, lambda: self._status.set("Cleaning temporary files…"))
                 log(f"Cleaning transient data under {app_root}")
-                clean_transient_app_data(app_root, log)
+                clean_transient_app_data(app_root, log, preserve_updates_dir=True)
             self.after(0, lambda: self._status.set("Installing new version (50–100%)…"))
             code = run_installer_silent(self._installer, log, report_progress)
             if code != 0:
@@ -811,6 +852,11 @@ class UpdateMiniApp(tk.Tk):
                     ),
                 )
                 return
+            if app_root is not None:
+                self.after(0, lambda: self._status.set("Cleaning downloaded installers…"))
+                deleted = clear_downloaded_installers(app_root, log, keep_latest=0)
+                if deleted:
+                    log(f"Deleted {deleted} installer file(s) after successful install.")
             self.after(0, self._finish_ok)
         except Exception as exc:  # pragma: no cover - defensive UI path
             self.after(0, lambda: self._finish_install_error(str(exc), 1))

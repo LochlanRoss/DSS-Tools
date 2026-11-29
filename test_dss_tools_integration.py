@@ -55,6 +55,29 @@ _SLOW = os.environ.get("RUN_SLOW_TESTS", "").strip().lower() in {"1", "true", "y
     "Slow integration tests skipped. Set RUN_SLOW_TESTS=1 to run (see README).",
 )
 class DssToolsIntegrationTests(DssToolsFixtures):
+    def test_legacy_dss_uses_representatives_and_ignores_description_continuations(self) -> None:
+        with self.workspace_files("multiline") as source:
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "2026-11-27"
+            sheet["T25"] = "Alice Smith\n(Power System Specialist)"
+            sheet["AC25"] = 8
+            sheet["AO25"] = "Bob Jones                (HV Cable Termination Specialist)"
+            sheet["AX26"] = 3
+            sheet["AF26"] = "(+1 hour for paperwork,"
+            sheet["AF27"] = "QAQC, RFIs and correspondence)"
+            sheet["AF28"] = "Demobilized from site"
+            sheet["AF29"] = "Loaded trailer"
+            sheet["AO28"] = "(Power System Specialist)"
+            workbook.save(source)
+            workbook.close()
+
+            records = parse_daily_records(source)
+            self.assertEqual({(record.employee, record.st, record.ot) for record in records}, {
+                ("Alice Smith", 8, 0),
+                ("Bob Jones", 0, 3),
+            })
+
     def test_parse_daily_records_ignores_numeric_name_cells(self) -> None:
         with self.workspace_files("sample") as source:
             self.build_source_workbook(source)
@@ -189,7 +212,7 @@ class DssToolsIntegrationTests(DssToolsFixtures):
                     source_file=record.source_file,
                     work_date=record.work_date,
                     source_sheet=record.source_sheet,
-                    employee="Alic Smith",
+                    employee="Alice Smit",
                     st=record.st,
                     ot=record.ot,
                     dt=record.dt,
@@ -198,14 +221,14 @@ class DssToolsIntegrationTests(DssToolsFixtures):
                 for record in typo_records[:1]
             ]
             warnings = find_potential_name_typos(
-                ["Alic Smith"],
-                ["Alice Smith", "Bob Jones", "Alic Smith"],
+                ["Alice Smit"],
+                ["Alice Smith", "Bob Jones", "Alice Smit"],
                 records + typo_records,
             )
 
             self.assertEqual(len(warnings), 1)
             warning = warnings[0]
-            self.assertEqual(warning.employee, "Alic Smith")
+            self.assertEqual(warning.employee, "Alice Smit")
             self.assertEqual(warning.similar_employee, "Alice Smith")
             self.assertTrue(warning.locations)
             self.assertTrue(any(typo_records[0].work_date.isoformat() in location for location in warning.locations))
@@ -371,7 +394,9 @@ class DssToolsIntegrationTests(DssToolsFixtures):
             self.assertIn("Alice", subject)
             self.assertIn("2026-04-06", subject)
             self.assertIn("Hi Alice", html)
-            self.assertIn("Source File", html)
+            self.assertIn("PF#", html)
+            self.assertIn("Source Sheet", html)
+            self.assertIn("Notes", html)
             self.assertIn("Week Total", html)
 
     def test_load_tracker_data_reuses_unchanged_file_records(self) -> None:
@@ -516,6 +541,17 @@ class DssToolsIntegrationTests(DssToolsFixtures):
                 second = load_tracker_data(source, previous_data=None, cache_dir=cache_dir)
 
             self.assertEqual(len(second.daily_records), len(first.daily_records))
+
+    def test_load_tracker_data_ignores_empty_disk_cache(self) -> None:
+        with self.workspace_files("source") as source, self.workspace_dir("cache") as cache_dir:
+            self.build_source_workbook(source)
+            workbook_hash = compute_workbook_content_hash(source.read_bytes())
+            save_cached_daily_records(cache_dir, source, workbook_hash, [])
+
+            loaded = load_tracker_data(source, previous_data=None, cache_dir=cache_dir)
+
+            self.assertGreater(len(loaded.daily_records), 0)
+            self.assertEqual(loaded.cache_status_by_path.get(source), "Miss")
 
 
 if __name__ == "__main__":
