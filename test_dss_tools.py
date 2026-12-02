@@ -1003,6 +1003,51 @@ class DssToolsTests(DssToolsFixtures):
         self.assertEqual(records[1].st, 8.5)
         self.assertEqual(records[1].total_hours, 8.5)
 
+    @unittest.skipUnless(os.name == "nt", "Windows file-sharing behavior")
+    def test_load_timesheet_records_reads_workbook_held_open_for_writing(self) -> None:
+        try:
+            import win32con
+            import win32file
+        except ImportError:
+            self.skipTest("pywin32 unavailable")
+        from openpyxl import load_workbook
+
+        with self.workspace_dir("timesheet_shared") as root:
+            path = root / "timesheet.xlsm"
+            workbook = Workbook()
+            workbook.active.append(["Employee", "Date", "ST", "OT", "DT"])
+            workbook.active.append(["Andrew Soandso", date(2026, 7, 14), 8, 1, 0])
+            workbook.save(path)
+            before = path.read_bytes()
+            handle = win32file.CreateFile(
+                str(path), win32con.GENERIC_WRITE, win32con.FILE_SHARE_READ,
+                None, win32con.OPEN_EXISTING, 0, None,
+            )
+            try:
+                def open_with_locked_path(source, **kwargs):
+                    if source == path:
+                        raise PermissionError("normal file open refused")
+                    return load_workbook(source, **kwargs)
+
+                with mock.patch("dss_hours_tracker.load_workbook", side_effect=open_with_locked_path):
+                    records, warnings = load_timesheet_records(path)
+            finally:
+                handle.Close()
+            self.assertEqual(path.read_bytes(), before)
+
+        self.assertEqual(warnings, [])
+        self.assertEqual([record.total_hours for record in records], [9])
+
+    def test_load_timesheet_records_reports_exclusive_access_failure(self) -> None:
+        with mock.patch("dss_hours_tracker.load_workbook", side_effect=PermissionError("locked")), mock.patch(
+            "dss_hours_tracker._read_shared_timesheet_bytes", side_effect=PermissionError("shared read refused"),
+        ):
+            records, warnings = load_timesheet_records(Path("timesheet.xlsm"))
+        self.assertEqual(records, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("shared read refused", warnings[0].details)
+        self.assertIn("Refresh", warnings[0].details)
+
     def test_load_timesheet_records_warns_for_unsupported_xls(self) -> None:
         with self.workspace_dir("timesheet_xls") as root:
             path = root / "legacy_timesheet.xls"

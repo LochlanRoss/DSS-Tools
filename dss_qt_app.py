@@ -3512,6 +3512,7 @@ class DssQtMainWindow(QMainWindow):
             ]
             if parse_warnings and not relevant_records:
                 for warning in parse_warnings:
+                    location = f"{warning.source_sheet} row {warning.row_number}: " if warning.row_number else ""
                     findings.append(
                         core.TimesheetComparisonFinding(
                             employee=employee,
@@ -3520,11 +3521,12 @@ class DssQtMainWindow(QMainWindow):
                             week_end=week_end,
                             issue="Timesheet Parse Warning",
                             summary=f"Could not parse usable rows from {selected_path.name} for the week of {week_start.isoformat()}.",
-                            details=f"{warning.source_sheet or '[sheet]'} row {warning.row_number}: {warning.details}",
+                            details=f"{location}{warning.details}",
                             timesheet_file=selected_path.name,
                             dss_source_files=dss_source_files,
                         )
                     )
+                continue
             if not relevant_records:
                 findings.append(
                     core.TimesheetComparisonFinding(

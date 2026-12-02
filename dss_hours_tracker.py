@@ -36,6 +36,7 @@ import tkinter as tk
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.utils import get_column_letter, range_boundaries
 
 try:
@@ -3226,7 +3227,7 @@ def discover_timesheet_candidates(
     last_week_start = this_week_start - timedelta(days=7)
     buckets: dict[str, list[tuple[int, date, Path]]] = {"this_week": [], "last_week": []}
     for path in resolved_root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in TIMESHEET_DISCOVERY_EXTENSIONS:
+        if path.name.startswith("~$") or path.suffix.lower() not in TIMESHEET_DISCOVERY_EXTENSIONS or not path.is_file():
             continue
         score = _timesheet_candidate_score(path, name_tokens)
         if score <= 0:
@@ -3429,6 +3430,20 @@ def load_timesheet_records(
     employee_name: str | None = None,
 ) -> tuple[list[TimesheetRecord], list[TimesheetParseWarning]]:
     path = Path(source_path)
+    try:
+        return _read_timesheet_records(path, employee_name=employee_name)
+    except (OSError, ValueError, KeyError, csv.Error, zipfile.BadZipFile, ET.ParseError, InvalidFileException) as exc:
+        details = f"Could not read the timesheet: {exc}"
+        if isinstance(exc, PermissionError):
+            details += " Check that the file is accessible locally and click Refresh to retry."
+        return [], [TimesheetParseWarning(path.name, "", 0, details)]
+
+
+def _read_timesheet_records(
+    path: Path,
+    *,
+    employee_name: str | None,
+) -> tuple[list[TimesheetRecord], list[TimesheetParseWarning]]:
     suffix = path.suffix.lower()
     if suffix == ".csv":
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -3443,7 +3458,10 @@ def load_timesheet_records(
                 details=f"Unsupported timesheet format for parsing: {path.suffix or '[no extension]'}.",
             )
         ]
-    workbook = load_workbook(path, data_only=True, read_only=True)
+    try:
+        workbook = load_workbook(path, data_only=True, read_only=True)
+    except PermissionError:
+        workbook = load_workbook(io.BytesIO(_read_shared_timesheet_bytes(path)), data_only=True, read_only=True)
     try:
         all_records: list[TimesheetRecord] = []
         all_warnings: list[TimesheetParseWarning] = []
@@ -3465,6 +3483,32 @@ def load_timesheet_records(
         return all_records, all_warnings
     finally:
         workbook.close()
+
+
+def _read_shared_timesheet_bytes(path: Path) -> bytes:
+    try:
+        import win32con
+        import win32file
+    except ImportError as exc:
+        raise PermissionError("Windows shared reading is unavailable.") from exc
+
+    try:
+        handle = win32file.CreateFile(
+            str(path),
+            win32con.GENERIC_READ,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+            None,
+            win32con.OPEN_EXISTING,
+            0,
+            None,
+        )
+        try:
+            size = win32file.GetFileSize(handle)
+            return win32file.ReadFile(handle, size)[1] if size else b""
+        finally:
+            handle.Close()
+    except win32file.error as exc:
+        raise PermissionError(f"Windows refused shared access to {path.name}: {exc.strerror}") from exc
 
 
 def _timesheet_pf_label(value: str) -> str:
